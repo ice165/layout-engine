@@ -70,7 +70,7 @@ class TestMcpApply:
         doc.add_paragraph("test")
 
         task_id = _create_docx(tmp_path / "default.docx", doc)
-        result = apply_document_layout(taskId=task_id)
+        result = apply_document_layout(task_id=task_id)
 
         assert result["success"] is True
         assert "operations" in result

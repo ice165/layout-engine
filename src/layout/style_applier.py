@@ -15,9 +15,7 @@ L2（局部清理操作）：
 
 v3.1 NEW:
   - apply_heading_fallback(doc, style_config) -> int:
-      - strategy "inherit_parent" (default):
-        heading4~6 从上个已配置级别继承，字号每级 -2pt，最小 9pt。
-        同时继承中文字体。
+      - 为每个未配置标题找最近已配置祖先，字号逐级 -2pt，最小 9pt。
       - strategy "preserve_original": 不做任何修改，返回 0。
 
 编排：
@@ -26,10 +24,10 @@ v3.1 NEW:
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Iterator
 
 from docx import Document
-from docx.shared import Pt, Cm, Emu
+from docx.shared import Pt, Cm
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
@@ -53,9 +51,6 @@ for _i in range(1, 7):
     _HEADING_STYLE_LEVEL[f"heading {_i}"] = _i
     _HEADING_STYLE_LEVEL[f"标题 {_i}"] = _i
     _HEADING_STYLE_LEVEL[f"标题{_i}"] = _i
-    _HEADING_STYLE_LEVEL[f"Head {_i}"] = _i
-    _HEADING_STYLE_LEVEL[f"head {_i}"] = _i
-    _HEADING_STYLE_LEVEL[f"Title {_i}"] = _i
 
 
 def _get_heading_level(style_name: str) -> int:
@@ -64,16 +59,19 @@ def _get_heading_level(style_name: str) -> int:
 
 
 def _is_body_paragraph(style_name: str, style_config: dict) -> bool:
-    """判断段落是否应按照 body 样式处理（非标题）。"""
-    level = _get_heading_level(style_name)
-    return level == 0
+    """判断段落是否为正文（非标题）。"""
+    return _get_heading_level(style_name) == 0
 
 
-def _para_is_heading(style_name: str, level: int | None = None) -> bool:
-    lvl = _get_heading_level(style_name)
-    if level is not None:
-        return lvl == level
-    return lvl >= 1
+def _iter_all_paragraphs(doc: Document) -> Iterator:
+    """遍历文档所有段落，包括表格单元格内的段落（修复 C3）。"""
+    for para in doc.paragraphs:
+        yield para
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                for para in cell.paragraphs:
+                    yield para
 
 
 # ============================================================================
@@ -94,7 +92,7 @@ def apply_font_uniform(doc: Document, style_config: dict) -> int:
     body_cfg = style_config.get("body", {})
 
     count = 0
-    for para in doc.paragraphs:
+    for para in _iter_all_paragraphs(doc):
         style_name = para.style.name if para.style else ""
 
         # 确定该段落的目标配置
@@ -151,7 +149,7 @@ def apply_spacing_uniform(doc: Document, style_config: dict) -> int:
     space_after = body_cfg.get("spaceAfter", None)
 
     count = 0
-    for para in doc.paragraphs:
+    for para in _iter_all_paragraphs(doc):
         if not _is_body_paragraph(para.style.name if para.style else "", style_config):
             continue
         pf = para.paragraph_format
@@ -176,7 +174,7 @@ def apply_alignment_uniform(doc: Document, style_config: dict) -> int:
     align_enum = _ALIGN_NAME_TO_ENUM.get(alignment, WD_ALIGN_PARAGRAPH.LEFT)
 
     count = 0
-    for para in doc.paragraphs:
+    for para in _iter_all_paragraphs(doc):
         if not _is_body_paragraph(para.style.name if para.style else "", style_config):
             continue
         para.alignment = align_enum
@@ -286,7 +284,7 @@ def normalize_full_half_width(doc: Document) -> int:
         修改的 run 数量。
     """
     count = 0
-    for para in doc.paragraphs:
+    for para in _iter_all_paragraphs(doc):
         for run in para.runs:
             text = run.text
             if not text:
@@ -373,7 +371,7 @@ def trim_paragraph_edges(doc: Document) -> int:
         修改的 run 数量。
     """
     count = 0
-    for para in doc.paragraphs:
+    for para in _iter_all_paragraphs(doc):
         if not para.runs:
             continue
         # 首 run: 去除左侧空白
@@ -408,26 +406,24 @@ def merge_adjacent_runs(doc: Document) -> int:
       - 字号相同
       - 粗体/斜体/下划线相同
 
+    使用 list() 副本迭代，避免 XML 修改后缓存失效（修复 C1）。
+
     Returns:
         合并消除的 run 数量。
     """
     merged = 0
-    for para in doc.paragraphs:
-        if len(para.runs) < 2:
+    for para in _iter_all_paragraphs(doc):
+        runs = list(para.runs)  # 副本，避免 XML 修改导致迭代器失效
+        if len(runs) < 2:
             continue
-        new_runs = []
-        current = para.runs[0]
-        for run in para.runs[1:]:
+        current = runs[0]
+        for run in runs[1:]:
             if _runs_have_same_format(current, run):
-                # 合并: 拼接文本
                 current.text = (current.text or "") + (run.text or "")
-                # 从 XML 中删除 run 元素
                 run._element.getparent().remove(run._element)
                 merged += 1
             else:
-                new_runs.append(current)
                 current = run
-        new_runs.append(current)
     return merged
 
 
@@ -474,7 +470,7 @@ def convert_manual_indent_to_para_indent(doc: Document, indent_per_space: float 
         转换的段落数量。
     """
     count = 0
-    for para in doc.paragraphs:
+    for para in _iter_all_paragraphs(doc):
         if not para.runs:
             continue
         first_run = para.runs[0]
@@ -507,16 +503,14 @@ def convert_manual_indent_to_para_indent(doc: Document, indent_per_space: float 
 # ============================================================================
 
 def apply_heading_fallback(doc: Document, style_config: dict) -> int:
-    """v3.1: 为未在 style_config 中配置的 heading4~6 应用自动继承样式。
+    """v3.1: 为未在 style_config 中配置的标题自动继承样式（修复 C5）。
 
-    策略：
-      - "inherit_parent" (默认):
-        1. 找到 style_config 中已配置的最高 heading 级别 (heading1~6)
-        2. 对于级别高于 last_configured 的标题段落:
-           fontSize = last_font_size - 2pt × (level - last_configured_level)
-           最小 9pt
-           eastAsia 字体继承自 last_configured
-      - "preserve_original": 不做任何修改，返回 0。
+    策略 (inherit_parent)：
+      对每个标题段落，若其级别未在 style_config 中显式配置，
+      向上查找最近已配置的祖先级别，字号逐级 -2pt（最小 9pt），
+      中文字体继承自祖先。
+
+    strategy "preserve_original": 不做任何修改。
 
     Args:
         doc: python-docx Document 对象
@@ -531,48 +525,55 @@ def apply_heading_fallback(doc: Document, style_config: dict) -> int:
     if strategy == "preserve_original":
         return 0
 
-    # ---- inherit_parent ---- #
-    # 1. 找到最后已配置的 heading 级别（从 6 往下找）
-    last_configured_level = 0
-    last_font_size = 12.0
-    last_chinese_font = "黑体"
-    for lvl in range(6, 0, -1):
+    # 1. 收集所有已配置的 heading 级别
+    configured: dict[int, dict] = {}
+    for lvl in range(1, 7):
         key = f"heading{lvl}"
         if key in style_config and "fontSize" in style_config[key]:
-            last_configured_level = lvl
-            last_font_size = style_config[key]["fontSize"]
-            last_chinese_font = style_config[key].get("chineseFontName", "黑体")
-            break
+            configured[lvl] = style_config[key]
 
-    if last_configured_level == 0:
+    if not configured:
         return 0
 
-    # 2. 遍历所有段落，对未配置标题应用继承
+    # 2. 遍历所有段落
     count = 0
-    HEADING_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-
-    for para in doc.paragraphs:
+    for para in _iter_all_paragraphs(doc):
         style_name = para.style.name if para.style else ""
         level = _get_heading_level(style_name)
+        if level == 0:
+            continue
 
-        # 跳过 body、已配置标题、无级别段落
-        if level <= last_configured_level:
+        # 如果该级别已显式配置 → 跳过（由 apply_font_uniform 处理）
+        key = f"heading{level}"
+        if key in style_config and "fontSize" in style_config[key]:
+            continue
+
+        # 查找最近已配置祖先（向上查找第一个已配置级别）
+        ancestor_cfg = None
+        ancestor_level = 0
+        for lvl in range(level - 1, 0, -1):
+            if lvl in configured:
+                ancestor_level = lvl
+                ancestor_cfg = configured[lvl]
+                break
+
+        if ancestor_cfg is None:
             continue
 
         # 计算继承字号（每低一级 -2pt，最小 9pt）
-        decrement = (level - last_configured_level) * 2
-        target_size = max(9.0, last_font_size - decrement)
+        decrement = (level - ancestor_level) * 2
+        target_size = max(9.0, ancestor_cfg["fontSize"] - decrement)
+        chinese_font = ancestor_cfg.get("chineseFontName", "黑体")
 
         # 更新每个 run
         for run in para.runs:
             run.font.size = Pt(target_size)
-            # 设置中文字体
             rPr = run._element.get_or_add_rPr()
             rFonts = rPr.find(qn("w:rFonts"))
             if rFonts is None:
                 rFonts = OxmlElement("w:rFonts")
                 rPr.insert(0, rFonts)
-            rFonts.set(qn("w:eastAsia"), last_chinese_font)
+            rFonts.set(qn("w:eastAsia"), chinese_font)
             count += 1
 
     return count

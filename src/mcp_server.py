@@ -225,7 +225,7 @@ def parse_document_structure(task_id: str, parse_mode: str = "rule") -> dict:
 # 工具 4: apply_document_layout
 # ============================================================================
 @mcp.tool()
-def apply_document_layout(taskId: str = "", styleConfig: dict | None = None) -> dict:
+def apply_document_layout(task_id: str = "", styleConfig: dict | None = None) -> dict:
     """L1+L2 排版执行 + headingFallback（v3.1）。
 
     按序执行 10 项操作：
@@ -234,18 +234,24 @@ def apply_document_layout(taskId: str = "", styleConfig: dict | None = None) -> 
       末尾: headingFallback（未配置标题自动继承）
 
     Args:
-        taskId: 任务 ID。
+        task_id: 任务 ID。
         styleConfig: 样式配置字典，会与默认配置合并。
     """
     try:
-        doc, meta = _get_task_doc(taskId)
+        doc, meta = _get_task_doc(task_id)
 
-        # 解析并合并样式配置
+        # 解析并合并样式配置（修复 C4：深层合并 heading1-6）
         user_config = styleConfig or {}
         merged_config = {**DEFAULT_STYLE, **user_config}
-        # 深层合并 body / headingFallback
+        # 深层合并 body
         if "body" in user_config and "body" in DEFAULT_STYLE:
             merged_config["body"] = {**DEFAULT_STYLE["body"], **user_config["body"]}
+        # 深层合并 heading1-6（修复 C4）
+        for level in range(1, 7):
+            key = f"heading{level}"
+            if key in user_config and key in DEFAULT_STYLE:
+                merged_config[key] = {**DEFAULT_STYLE[key], **user_config[key]}
+        # 深层合并 headingFallback
         if "headingFallback" in user_config and "headingFallback" in DEFAULT_STYLE:
             merged_config["headingFallback"] = {
                 **DEFAULT_STYLE["headingFallback"],
@@ -255,19 +261,19 @@ def apply_document_layout(taskId: str = "", styleConfig: dict | None = None) -> 
         layout_result = apply_layout(doc, merged_config)
 
         # 保存排版后的文档到任务工作目录
-        work_dir = _task_manager.get_task_dir(taskId)
+        work_dir = _task_manager.get_task_dir(task_id)
         output_docx = work_dir / "exports" / "layout_output.docx"
         save_docx(doc, str(output_docx))
 
         _task_manager.update_meta(
-            taskId,
+            task_id,
             status="layout_applied",
             layoutOperations=layout_result["operations"],
             layoutTotalChanges=layout_result["totalChanges"],
         )
 
         return _success_response({
-            "taskId": taskId,
+            "taskId": task_id,
             "operations": layout_result["operations"],
             "totalChanges": layout_result["totalChanges"],
             "outputPath": str(output_docx),
@@ -397,6 +403,35 @@ def query_task_status(task_id: str) -> dict:
                 if k not in ("taskId", "status", "sourcePath", "createdAt", "updatedAt", "expiresAt")
             },
             "artifacts": artifacts,
+        })
+    except LayoutError as e:
+        return _error_response(e.error_code.value, e.message)
+    except Exception as e:
+        return _error_response("INTERNAL_ERROR", str(e))
+
+
+# ============================================================================
+# 工具 7: generate_layout_report（修复 C6）
+# ============================================================================
+@mcp.tool()
+def generate_layout_report(task_id: str, report_format: str = "markdown") -> dict:
+    """排版报告生成。
+
+    从任务中间产物生成排版处理报告。
+
+    Args:
+        task_id: 任务 ID。
+        report_format: "markdown" 或 "txt"。
+    """
+    try:
+        if not _task_manager.task_exists(task_id):
+            return _error_response("TASK_NOT_FOUND", f"任务不存在: {task_id}")
+
+        report_path = generate_report(task_id, _task_manager, report_format)
+        return _success_response({
+            "taskId": task_id,
+            "reportPath": report_path,
+            "reportFormat": report_format,
         })
     except LayoutError as e:
         return _error_response(e.error_code.value, e.message)
