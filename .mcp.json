@@ -1,12 +1,9 @@
 {
   "mcpServers": {
     "layout-engine": {
-      "command": "C:\\Users\\ASUS\\AppData\\Local\\pypoetry\\Cache\\virtualenvs\\layout-mcp-Jbq9Ehak-py3.13\\Scripts\\python.exe",
-      "args": [
-        "-m",
-        "src.mcp_server"
-      ],
-      "cwd": "D:/Claude Code/Project4"
+      "command": ".\\start_mcp.bat",
+      "args": [],
+      "cwd": "."
     }
   }
 }
