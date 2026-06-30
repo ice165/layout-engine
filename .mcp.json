@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "layout-engine": {
-      "command": "poetry",
-      "args": ["run", "python", "-m", "src.mcp_server"],
+      "command": "C:\\Users\\ASUS\\AppData\\Local\\pypoetry\\Cache\\virtualenvs\\layout-mcp-Jbq9Ehak-py3.13\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "src.mcp_server"
+      ],
       "cwd": "D:/Claude Code/Project4"
     }
   }
