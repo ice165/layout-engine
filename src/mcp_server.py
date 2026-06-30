@@ -320,6 +320,11 @@ def export_document_to_format(
         # 确定输出路径
         if output_path:
             dest = output_path
+            # 安全检查: 禁止路径遍历攻击
+            if ".." in dest.replace("\\", "/").split("/"):
+                return _error_response(
+                    "PATH_TRAVERSAL", "输出路径包含非法的路径遍历字符"
+                )
         else:
             work_dir = _task_manager.get_task_dir(task_id)
             dest = str(work_dir / "exports" / "exported_output.docx")

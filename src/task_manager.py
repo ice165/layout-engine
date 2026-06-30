@@ -1,6 +1,6 @@
 """任务状态管理。"""
 from __future__ import annotations
-import json, shutil, uuid
+import json, os, shutil, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -39,12 +39,12 @@ class TaskManager:
         return (self._task_dir(task_id) / "meta.json").exists()
 
     def save_json(self, task_id: str, filename: str, data: Any) -> None:
-        path = self._task_dir(task_id) / filename
+        path = self._safe_path(task_id, filename)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
     def load_json(self, task_id: str, filename: str) -> Any:
-        path = self._task_dir(task_id) / filename
+        path = self._safe_path(task_id, filename)
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
     def save_paragraph_chunk(self, task_id: str, page_index: int, data: dict) -> None:
@@ -68,7 +68,19 @@ class TaskManager:
         return removed
 
     def _task_dir(self, task_id: str) -> Path:
-        return self.base_dir / f"layout_task_{task_id}"
+        if not task_id or '..' in task_id or '/' in task_id or '\\' in task_id:
+            raise ValueError("Invalid task_id")
+        resolved = (self.base_dir / f"layout_task_{task_id}").resolve()
+        if not str(resolved).startswith(str(self.base_dir.resolve())):
+            raise ValueError("Path traversal detected")
+        return resolved
+
+    def _safe_path(self, task_id: str, filename: str) -> Path:
+        task_dir = self._task_dir(task_id).resolve()
+        target = (task_dir / filename).resolve()
+        if not str(target).startswith(str(task_dir) + os.sep):
+            raise ValueError("Path traversal detected")
+        return target
 
     def _write_meta(self, task_id: str, meta: dict) -> None:
         (self._task_dir(task_id) / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
