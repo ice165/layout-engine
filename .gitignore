@@ -25,3 +25,10 @@ Thumbs.db
 .coverage
 htmlcov/
 *.coverage.*
+
+# Temp files
+temp_plan*.txt
+
+# Session artifacts
+.superpowers/sdd/*.diff
+.superpowers/sdd/task-*-report.md
