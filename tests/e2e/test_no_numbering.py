@@ -80,7 +80,7 @@ class TestNoNumberingPipeline:
         )
 
         # ---- Apply ----
-        apply = apply_document_layout(task_id, style_config_json="{}")
+        apply = apply_document_layout(task_id, styleConfig={})
         assert apply["success"] is True
         ops = apply["operations"]
         # body 段落应被统一
@@ -130,7 +130,7 @@ class TestNoNumberingPipeline:
         task_id = convert_result["taskId"]
 
         parse_document_structure(task_id)
-        apply_document_layout(task_id, style_config_json="{}")
+        apply_document_layout(task_id, styleConfig={})
 
         output_path = str(bare_docx.parent / "bare_final.docx")
         export_document_to_format(task_id, "docx", output_path)

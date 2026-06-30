@@ -99,7 +99,7 @@ class TestStandardThesisPipeline:
             "heading2": {"chineseFontName": "黑体", "fontSize": 14.0, "bold": True},
             "headingFallback": {"strategy": "inherit_parent"},
         })
-        apply_result = apply_document_layout(task_id, style_config_json=style_json)
+        apply_result = apply_document_layout(task_id, styleConfig=json.loads(style_json))
         assert apply_result["success"] is True, f"Apply failed: {apply_result}"
         assert apply_result["totalChanges"] >= 0
         ops = apply_result["operations"]

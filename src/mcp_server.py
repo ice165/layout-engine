@@ -91,18 +91,18 @@ def _get_task_doc(task_id: str) -> tuple:
         raise LayoutError(ErrorCode.TASK_NOT_FOUND, f"任务 {task_id} 不存在")
 
     meta = _task_manager.get_meta(task_id)
-    source_path = meta.get("sourcePath", "")
+    inputPath = meta.get("sourcePath", "")
 
-    if not source_path or not Path(source_path).exists():
-        raise LayoutError(ErrorCode.FILE_NOT_FOUND, f"源文件不存在: {source_path}")
+    if not inputPath or not Path(inputPath).exists():
+        raise LayoutError(ErrorCode.FILE_NOT_FOUND, f"源文件不存在: {inputPath}")
 
-    if not source_path.lower().endswith(".docx"):
+    if not inputPath.lower().endswith(".docx"):
         raise LayoutError(
             ErrorCode.UNSUPPORTED_FORMAT,
-            f"不支持的源文件格式: {Path(source_path).suffix}。MVP 仅支持 .docx。",
+            f"不支持的源文件格式: {Path(inputPath).suffix}。MVP 仅支持 .docx。",
         )
 
-    doc = read_docx(source_path)
+    doc = read_docx(inputPath)
     return doc, meta
 
 
@@ -110,18 +110,18 @@ def _get_task_doc(task_id: str) -> tuple:
 # 工具 1: convert_document_to_docx
 # ============================================================================
 @mcp.tool()
-def convert_document_to_docx(source_path: str) -> dict:
+def convert_document_to_docx(inputPath: str) -> dict:
     """格式转换 + 懒任务创建（MVP 仅支持 .docx 输入）。
 
     验证源文件存在且为 .docx 格式，创建排版任务并返回 taskId。
 
     Args:
-        source_path: 源 .docx 文件的绝对路径。
+        inputPath: 源 .docx 文件的绝对路径。
     """
     try:
-        path = Path(source_path)
+        path = Path(inputPath)
         if not path.exists():
-            return _error_response("FILE_NOT_FOUND", f"文件不存在: {source_path}")
+            return _error_response("FILE_NOT_FOUND", f"文件不存在: {inputPath}")
         if path.suffix.lower() not in (".docx",):
             return _error_response(
                 "UNSUPPORTED_FORMAT",
@@ -225,7 +225,7 @@ def parse_document_structure(task_id: str, parse_mode: str = "rule") -> dict:
 # 工具 4: apply_document_layout
 # ============================================================================
 @mcp.tool()
-def apply_document_layout(task_id: str, style_config_json: str = "{}") -> dict:
+def apply_document_layout(taskId: str = "", styleConfig: dict | None = None) -> dict:
     """L1+L2 排版执行 + headingFallback（v3.1）。
 
     按序执行 10 项操作：
@@ -234,21 +234,14 @@ def apply_document_layout(task_id: str, style_config_json: str = "{}") -> dict:
       末尾: headingFallback（未配置标题自动继承）
 
     Args:
-        task_id: 任务 ID。
-        style_config_json: JSON 字符串格式的样式配置，会与默认配置合并。
+        taskId: 任务 ID。
+        styleConfig: 样式配置字典，会与默认配置合并。
     """
     try:
-        doc, meta = _get_task_doc(task_id)
+        doc, meta = _get_task_doc(taskId)
 
         # 解析并合并样式配置
-        user_config = {}
-        try:
-            user_config = json.loads(style_config_json)
-        except json.JSONDecodeError:
-            return _error_response(
-                "STYLE_CONFIG_INVALID", f"样式配置 JSON 解析失败: {style_config_json}"
-            )
-
+        user_config = styleConfig or {}
         merged_config = {**DEFAULT_STYLE, **user_config}
         # 深层合并 body / headingFallback
         if "body" in user_config and "body" in DEFAULT_STYLE:
@@ -262,19 +255,19 @@ def apply_document_layout(task_id: str, style_config_json: str = "{}") -> dict:
         layout_result = apply_layout(doc, merged_config)
 
         # 保存排版后的文档到任务工作目录
-        work_dir = _task_manager.get_task_dir(task_id)
+        work_dir = _task_manager.get_task_dir(taskId)
         output_docx = work_dir / "exports" / "layout_output.docx"
         save_docx(doc, str(output_docx))
 
         _task_manager.update_meta(
-            task_id,
+            taskId,
             status="layout_applied",
             layoutOperations=layout_result["operations"],
             layoutTotalChanges=layout_result["totalChanges"],
         )
 
         return _success_response({
-            "taskId": task_id,
+            "taskId": taskId,
             "operations": layout_result["operations"],
             "totalChanges": layout_result["totalChanges"],
             "outputPath": str(output_docx),

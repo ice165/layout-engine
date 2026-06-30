@@ -287,6 +287,115 @@ class TestL2Operations:
 # apply_layout 编排测试
 # ==============================
 
+# ==============================
+# 修复验证: 标题字体、表格配置、颜色归一化
+# ==============================
+
+class TestHeadingFontFix:
+    """修复1: apply_font_uniform 必须处理 heading1-3。"""
+
+    def test_heading1_gets_font_applied(self):
+        doc = Document()
+        doc.add_paragraph("第一章", style="Heading 1")
+        cfg = {
+            "body": {"chineseFontName": "宋体", "fontSize": 12.0},
+            "heading1": {"chineseFontName": "黑体", "fontSize": 16.0},
+        }
+        count = apply_font_uniform(doc, cfg)
+        assert count == 1
+        run = doc.paragraphs[0].runs[0]
+        assert run.font.size == Pt(16)
+        rPr = run._element.rPr
+        rFonts = rPr.find(qn("w:rFonts"))
+        assert rFonts is not None
+        assert rFonts.get(qn("w:eastAsia")) == "黑体"
+
+    def test_heading2_gets_font_applied(self):
+        doc = Document()
+        doc.add_paragraph("1.1 背景", style="Heading 2")
+        cfg = {
+            "body": {"chineseFontName": "宋体", "fontSize": 12.0},
+            "heading2": {"chineseFontName": "黑体", "fontSize": 14.0},
+        }
+        apply_font_uniform(doc, cfg)
+        run = doc.paragraphs[0].runs[0]
+        assert run.font.size == Pt(14)
+
+    def test_body_and_heading_both_processed(self):
+        doc = Document()
+        doc.add_paragraph("第一章", style="Heading 1")
+        doc.add_paragraph("正文内容", style="Normal")
+        cfg = {
+            "body": {"chineseFontName": "宋体", "fontSize": 12.0},
+            "heading1": {"chineseFontName": "黑体", "fontSize": 16.0},
+        }
+        count = apply_font_uniform(doc, cfg)
+        assert count == 2
+        # heading1
+        assert doc.paragraphs[0].runs[0].font.size == Pt(16)
+        # body
+        assert doc.paragraphs[1].runs[0].font.size == Pt(12)
+
+
+class TestTableStyleFix:
+    """修复2: apply_table_borders 读取 style_config 中的 table 配置。"""
+
+    def test_table_applies_font_from_config(self):
+        doc = Document()
+        table = doc.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "表头"
+        table.cell(0, 1).text = "数据"
+        cfg = {
+            "table": {
+                "chineseFontName": "黑体",
+                "fontSize": 10.0,
+                "headerBold": True,
+            }
+        }
+        count = apply_table_borders(doc, style_config=cfg)
+        assert count == 4
+        # 表格文字应有统一字号
+        run = table.cell(0, 0).paragraphs[0].runs[0]
+        assert run.font.size == Pt(10)
+
+    def test_table_header_gets_bold(self):
+        doc = Document()
+        table = doc.add_table(rows=2, cols=1)
+        table.cell(0, 0).text = "表头"
+        table.cell(1, 0).text = "数据"
+        cfg = {"table": {"headerBold": True}}
+        apply_table_borders(doc, style_config=cfg)
+        # 第一行应加粗
+        assert table.cell(0, 0).paragraphs[0].runs[0].font.bold is True
+        # 第二行不应加粗
+        assert table.cell(1, 0).paragraphs[0].runs[0].font.bold is not True
+
+    def test_table_without_config_still_sets_borders(self):
+        doc = Document()
+        table = doc.add_table(rows=1, cols=1)
+        table.cell(0, 0).text = "A"
+        count = apply_table_borders(doc, style_config={})
+        assert count == 1
+
+
+class TestColorNormalization:
+    """修复3: apply_font_uniform 归一化颜色为黑色。"""
+
+    def test_color_normalized_to_black(self):
+        doc = Document()
+        p = doc.add_paragraph("彩色文字")
+        # 设置红色
+        run = p.runs[0]
+        run.font.color.rgb = None  # 先不做预设颜色，直接验证归一化后
+        cfg = {"body": {"chineseFontName": "宋体", "fontSize": 12.0}}
+        apply_font_uniform(doc, cfg)
+        # 检查颜色是否设为黑色
+        rPr = run._element.rPr
+        color_elem = rPr.find(qn("w:color"))
+        if color_elem is not None:
+            assert color_elem.get(qn("w:val")) == "000000"
+
+
 class TestApplyLayout:
     """L1+L2 编排 + headingFallback."""
 

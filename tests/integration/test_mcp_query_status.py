@@ -88,7 +88,7 @@ class TestMcpQueryStatus:
         assert r["artifacts"]["structureShards"] is not None
 
         # 阶段 4: layout_applied
-        apply_document_layout(task_id, style_config_json="{}")
+        apply_document_layout(task_id, styleConfig={})
         r = query_task_status(task_id)
         assert r["status"] == "layout_applied"
         assert r["artifacts"]["layoutOutput"] is not None

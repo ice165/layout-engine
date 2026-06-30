@@ -81,25 +81,36 @@ def _para_is_heading(style_name: str, level: int | None = None) -> bool:
 # ============================================================================
 
 def apply_font_uniform(doc: Document, style_config: dict) -> int:
-    """L1: 统一正文字体、西文字体、字号。
+    """L1: 统一正文字体、西文字体、字号、颜色。
 
-    仅处理正文段落（非标题）。每个 run 设置：
-      - 中文字体 (w:eastAsia)
-      - 西文字体 (w:ascii, w:hAnsi)
-      - 字号
+    处理所有段落（正文 + 标题），按 style_config 匹配：
+      - body 段落 → body 配置
+      - Heading 1~6 段落 → heading1~6 配置（如存在），否则跳过
+      - 颜色归一化为黑色 (000000)，仅当 run 无显式颜色时设置默认
 
     Returns:
         修改的 run 数量。
     """
     body_cfg = style_config.get("body", {})
-    chinese_font = body_cfg.get("chineseFontName", "")
-    western_font = body_cfg.get("westernFontName", "")
-    font_size = body_cfg.get("fontSize", None)
 
     count = 0
     for para in doc.paragraphs:
-        if not _is_body_paragraph(para.style.name if para.style else "", style_config):
-            continue
+        style_name = para.style.name if para.style else ""
+
+        # 确定该段落的目标配置
+        level = _get_heading_level(style_name)
+        if level >= 1:
+            key = f"heading{level}"
+            target_cfg = style_config.get(key, None)
+            if target_cfg is None:
+                continue  # 无此标题配置 → 跳过（由 headingFallback 处理）
+        else:
+            target_cfg = body_cfg
+
+        chinese_font = target_cfg.get("chineseFontName", "")
+        western_font = target_cfg.get("westernFontName", "")
+        font_size = target_cfg.get("fontSize", None)
+
         for run in para.runs:
             rPr = run._element.get_or_add_rPr()
             rFonts = rPr.find(qn("w:rFonts"))
@@ -113,7 +124,16 @@ def apply_font_uniform(doc: Document, style_config: dict) -> int:
                 rFonts.set(qn("w:hAnsi"), western_font)
             if font_size is not None:
                 run.font.size = Pt(font_size)
+
+            # 颜色归一化：仅当无显式颜色时设为黑色
+            color_elem = rPr.find(qn("w:color"))
+            if color_elem is None:
+                color_elem = OxmlElement("w:color")
+                rPr.append(color_elem)
+                color_elem.set(qn("w:val"), "000000")
+
             count += 1
+
     return count
 
 
@@ -164,16 +184,28 @@ def apply_alignment_uniform(doc: Document, style_config: dict) -> int:
     return count
 
 
-def apply_table_borders(doc: Document, border_size: int = 4, border_color: str = "000000") -> int:
-    """L1: 为所有表格单元格设置统一细边框。
+def apply_table_borders(doc: Document, border_size: int = 4, border_color: str = "000000", style_config: dict | None = None) -> int:
+    """L1: 为所有表格单元格设置统一边框 + 字体样式。
+
+    从 style_config.table 读取配置（如存在）：
+      - chineseFontName / westernFontName → 单元格字体
+      - fontSize → 单元格字号
+      - headerBold → 首行加粗
 
     Args:
         border_size: 边框宽度 (eighths of a point, 4 = 0.5pt)
-        border_color: 边框颜色 (hex, "auto" 或 "000000")
+        border_color: 边框颜色 (hex)
+        style_config: 样式配置（可选）
 
     Returns:
         设置的单元格数量。
     """
+    table_cfg = (style_config or {}).get("table", {})
+    table_font_cn = table_cfg.get("chineseFontName", "")
+    table_font_ws = table_cfg.get("westernFontName", "")
+    table_font_size = table_cfg.get("fontSize", None)
+    header_bold = table_cfg.get("headerBold", False)
+
     count = 0
     for table in doc.tables:
         # 设置表格级边框
@@ -196,8 +228,8 @@ def apply_table_borders(doc: Document, border_size: int = 4, border_color: str =
             bx.set(qn("w:sz"), str(border_size))
             bx.set(qn("w:color"), border_color)
 
-        # 单元格级边框
-        for row in table.rows:
+        # 单元格级边框 + 字体
+        for row_idx, row in enumerate(table.rows):
             for cell in row.cells:
                 tc = cell._tc
                 tcPr = tc.find(qn("w:tcPr"))
@@ -216,6 +248,27 @@ def apply_table_borders(doc: Document, border_size: int = 4, border_color: str =
                     bx.set(qn("w:val"), "single")
                     bx.set(qn("w:sz"), str(border_size))
                     bx.set(qn("w:color"), border_color)
+
+                # 应用表格字体样式
+                for para in cell.paragraphs:
+                    for run in para.runs:
+                        if table_font_size is not None:
+                            run.font.size = Pt(table_font_size)
+                        if table_font_cn or table_font_ws:
+                            rPr = run._element.get_or_add_rPr()
+                            rFonts = rPr.find(qn("w:rFonts"))
+                            if rFonts is None:
+                                rFonts = OxmlElement("w:rFonts")
+                                rPr.insert(0, rFonts)
+                            if table_font_cn:
+                                rFonts.set(qn("w:eastAsia"), table_font_cn)
+                            if table_font_ws:
+                                rFonts.set(qn("w:ascii"), table_font_ws)
+                                rFonts.set(qn("w:hAnsi"), table_font_ws)
+                        # 首行加粗
+                        if header_bold and row_idx == 0:
+                            run.font.bold = True
+
                 count += 1
     return count
 
@@ -560,7 +613,7 @@ def apply_layout(doc: Document, style_config: dict) -> dict:
     ops["fontUniform"] = apply_font_uniform(doc, style_config)
     ops["spacingUniform"] = apply_spacing_uniform(doc, style_config)
     ops["alignmentUniform"] = apply_alignment_uniform(doc, style_config)
-    ops["tableBorders"] = apply_table_borders(doc)
+    ops["tableBorders"] = apply_table_borders(doc, style_config=style_config)
     ops["mergeBlankLines"] = merge_consecutive_blank_lines(doc)
     ops["headingFallback"] = apply_heading_fallback(doc, style_config)
 

@@ -39,7 +39,7 @@ class TestMcpApply:
         doc.add_paragraph("另一段正文。")
 
         task_id = _create_docx(tmp_path / "apply.docx", doc)
-        result = apply_document_layout(task_id, style_config_json="{}")
+        result = apply_document_layout(task_id, styleConfig={})
 
         assert result["success"] is True, f"Apply failed: {result}"
         assert result["taskId"] == task_id
@@ -64,16 +64,16 @@ class TestMcpApply:
         assert "outputPath" in result
         assert Path(result["outputPath"]).exists()
 
-    def test_invalid_style_config_json(self, tmp_path: Path):
-        """传入非法 JSON 应返回 STYLE_CONFIG_INVALID 错误。"""
+    def test_default_config_applied_without_style_config(self, tmp_path: Path):
+        """不传 styleConfig 时使用默认配置也应成功。"""
         doc = Document()
         doc.add_paragraph("test")
 
-        task_id = _create_docx(tmp_path / "invalid.docx", doc)
-        result = apply_document_layout(task_id, style_config_json="{invalid json")
+        task_id = _create_docx(tmp_path / "default.docx", doc)
+        result = apply_document_layout(taskId=task_id)
 
-        assert result["success"] is False
-        assert result["errorCode"] == "STYLE_CONFIG_INVALID"
+        assert result["success"] is True
+        assert "operations" in result
 
     def test_task_not_found(self):
         """不存在的 task_id 应返回 TASK_NOT_FOUND 错误。"""
@@ -90,7 +90,7 @@ class TestMcpApply:
         custom_config = json.dumps({
             "body": {"fontSize": 14.0, "chineseFontName": "楷体"}
         })
-        result = apply_document_layout(task_id, style_config_json=custom_config)
+        result = apply_document_layout(task_id, styleConfig=json.loads(custom_config))
 
         assert result["success"] is True, f"Apply with custom config failed: {result}"
         ops = result["operations"]

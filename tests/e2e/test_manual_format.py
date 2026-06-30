@@ -71,7 +71,7 @@ class TestManualFormatPipeline:
         )
 
         # ---- Apply — 含 L2 indent 修复 ----
-        apply = apply_document_layout(task_id, style_config_json="{}")
+        apply = apply_document_layout(task_id, styleConfig={})
         assert apply["success"] is True
         ops = apply["operations"]
         # convertIndent 应至少修复了手动缩进的段落
@@ -103,7 +103,7 @@ class TestManualFormatPipeline:
         # 先解析以便后续验证
         parse_document_structure(task_id)
 
-        apply = apply_document_layout(task_id, style_config_json="{}")
+        apply = apply_document_layout(task_id, styleConfig={})
         assert apply["success"] is True
         ops = apply["operations"]
         # headingFallback 操作计数为 run 级，手动文档无 Heading 样式所以应为 0
