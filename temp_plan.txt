@@ -1,0 +1,502 @@
+多格式文档智能统一排版系统 · 项目计划书 v3.0
+
+一、核心架构决策（先于一切的三个关键问题）
+在展开完整计划前，先明确三个必须锁定的架构决策，所有后续设计均基于此。
+决策1：大模型调用架构 → 选择方案A
+MCP工具执行期间无法反向请求Claude推理，因此采用两阶段交互模式：
+第一阶段：parse_document_structure 执行纯规则解析          ↓ 返回结果中包含低置信度段落列表第二阶段：Claude 在对话层对低置信度段落做推理判断          ↓ 调用 resolve_structure_ambiguity 传入判断结果第三阶段：apply_document_layout 读取确认后的结构数据执行排版
+新增工具 resolve_structure_ambiguity，作为Claude推理结果的写入入口。大模型不在工具内部调用，全程由Claude Code在对话层完成推理，MCP Server保持纯本地执行，无任何外部网络请求。
+
+决策2：中间产物序列化格式 → 分层存储
+任务工作目录结构：/tmp/layout_task_{uuid}/├── meta.json              # 任务元数据（状态、时间戳、源文件信息）├── source_converted.docx  # 转换后的中间docx├── precheck_result.json   # 预检结果（<50KB，完整传递给Claude）├── structure/│   ├── paragraphs.json    # 段落结构（按需分片，每片≤500段落）│   ├── sections.json      # 区块识别结果│   └── ambiguous.json     # 待确认的低置信度段落├── layout_output.docx     # 排版后输出文件└── report.md              # 排版报告
+分片策略：段落数超过500时自动分片存储，Claude每次仅读取当前处理分片，彻底解决上下文膨胀。格式选JSON：人类可读、跨版本兼容、无额外依赖。
+
+决策3：任务创建方式 → 懒创建，取消独立工具
+create_layout_task 作为独立工具价值不足，改为懒创建：
+convert_document_to_docx 未传入 taskId 时自动创建任务，返回新生成的 taskId
+后续所有工具传入此 taskId 自动复用任务上下文
+保留一个轻量的 query_task_status 工具用于查询任务状态与中间产物路径
+
+二、项目概述
+1. 项目目标
+构建一套可由 Claude Code 通过 MCP 协议调度的自动化排版系统，支持 .doc / .docx / .pdf 三类输入文档，按照指定排版规范或参考文档格式，自动完成结构识别、样式统一、异常处理与标准化输出，生成符合要求的 .docx 或 .pdf 文件。
+2. 核心设计原则
+#
+原则
+具体含义
+1
+分级内容保真
+L1~L4四级操作分级，L1+L2默认开启，L3显式授权，L4永久禁止
+2
+样式与内容分离
+提取结构化内容后映射目标模板，不在原文上补丁式修改
+3
+规则为主，大模型为辅
+规则引擎处理所有确定性操作，Claude仅处理低置信度模糊段落
+4
+异常分级处理
+可自动修复的问题静默处理，高风险问题保留原样并告警
+5
+接口标准化
+全部能力通过MCP协议暴露，遵循统一输入输出规范
+6
+任务状态可追溯
+taskId会话机制管理中间产物，支持断点续跑与分步调试
+3. 适用场景
+学术论文、毕业论文、课程报告的格式标准化
+企业内部文档、技术方案的样式规范统一
+多来源文档的格式归一化与批量排版
+参考文献区块样式统一与引用标记规范化
+
+三、整体技术架构
+┌──────────────────────────────────────────────────────────┐│         客户端层：Claude Code（MCP Client）               ││         自然语言理解 · 低置信度段落推理 · 流程编排         │├──────────────────────────────────────────────────────────┤│              MCP 协议层（stdio通信）                       ││         标准工具调用 · 统一错误处理 · JSON Schema校验      │├──────────────────────────────────────────────────────────┤│              任务状态管理层                                ││    taskId会话 · 中间产物缓存 · 分片存储 · 并发隔离         │├──────────────────────────────────────────────────────────┤│              排版引擎服务层（MCP Server）                   │├────────────┬────────────┬────────────┬───────────────────┤│  格式转换  │  预检分流  │  结构解析  │  排版执行 · 导出   ││  模块      │  模块      │  模块      │  模块              │├────────────┴────────────┴────────────┴───────────────────┤│              依赖层                                        ││  python-docx · pdf2docx · LibreOffice · PyMuPDF           ││  PaddleOCR(可选) · pywin32(Windows可选)                   │└──────────────────────────────────────────────────────────┘
+通信模式：stdio，本地进程直连，零网络依赖，零额外服务。
+
+四、四级内容保真体系
+所有排版操作按风险等级归类，明确默认权限边界。这是整个系统最重要的业务规则。
+等级
+操作类型
+具体操作
+默认状态
+触发方式
+L1
+纯格式调整
+字体/字号/颜色统一行距/缩进/对齐设置页面边距调整表格边框样式统一全半角字符规范化角标格式统一
+默认开启
+无需配置
+L2
+轻度格式归一化
+≥3个连续空行合并为1个段落首尾空格清理相邻同格式run合并行首手动空格→段落缩进
+默认开启
+无需配置
+L3
+内容结构重组
+浮动图片→嵌入式文本框内容提取并入正文手动编号→自动列表分栏取消合并为单栏脚注→正文括号标注
+默认关闭
+需显式传入 enableLevel3Ops: true
+L4
+内容生成与补全
+自动补全缺失章节改写原文语句修正参考文献内容自动生成摘要
+永久禁止
+不提供该能力，仅输出告警提示人工处理
+核心红线：系统永远不会自动生成、补全或修改原文内容。所有L4场景只输出告警，由人工处理。
+
+五、MCP 工具接口完整定义
+系统共8个MCP工具，覆盖完整排版流程。
+
+工具1：格式统一转换（含懒创建任务）
+工具名：convert_document_to_docx
+输入参数：
+{  "type": "object",  "required": ["inputPath"],  "properties": {    "inputPath": {      "type": "string",      "description": "源文件绝对路径，支持 .doc / .docx / .pdf"    },    "taskId": {      "type": "string",      "description": "任务ID；不传则自动创建新任务并返回taskId"    },    "outputPath": {      "type": "string",      "description": "输出docx路径；不传则自动存入任务目录"    },    "priorityEngine": {      "type": "string",      "enum": ["auto", "libreoffice", "word", "pdf2docx"],      "default": "auto"    },    "enableOCR": {      "type": "boolean",      "default": false,      "description": "是否对扫描件PDF启用OCR（仅提取纯文本，无排版还原）"    }  }}
+输出：
+{  "taskId": "uuid-xxxx",  "taskWorkDir": "/tmp/layout_task_xxxx/",  "success": true,  "outputPath": "/tmp/layout_task_xxxx/source_converted.docx",  "sourceFormat": "pdf",  "pdfType": "text | complex | scanned | encrypted",  "restorationRisk": "low | medium | high",  "warnings": ["文档包含双栏布局，转换后可能存在语序错位，建议人工核对"],  "convertDurationMs": 2300}
+引擎选型逻辑：
+.docx → python-docx 直接读取（保真100%）.doc  → LibreOffice 主方案（保真90%+）        Windows环境自动检测Word，作为备用方案.pdf  → 转换前先检测类型：        ├─ 加密PDF → 直接返回错误，不尝试转换        ├─ 扫描件PDF → enableOCR=false时告警并返回错误        │              enableOCR=true时调用PaddleOCR提取纯文本        ├─ 单栏文本型PDF（简单表格）→ pdf2docx（保真75%~85%）        └─ 复杂PDF（双栏/嵌套表格/公式）→ pdf2docx（保真40%~60%）                                           输出高风险告警，强烈建议人工核对
+
+工具2：文档预检与模式分流
+工具名：precheck_document_layout
+输入参数：
+{  "type": "object",  "required": ["docxPath"],  "properties": {    "docxPath": { "type": "string" },    "taskId": { "type": "string" },    "scoreThreshold": {      "type": "object",      "properties": {        "ruleMin": { "type": "number", "default": 80 },        "hybridMin": { "type": "number", "default": 55 }      }    }  }}
+输出：
+{  "taskId": "uuid-xxxx",  "totalScore": 72,  "recommendedMode": "hybrid",  "dimensionScores": {    "styleStandardization": 30,    "structureRegularity": 20,    "formatConsistency": 12,    "elementCompatibility": 10  },  "riskList": [    {      "level": 2,      "category": "image",      "description": "存在6张浮动图片，L3级操作开启后将转为嵌入式",      "autoFixable": false,      "requiresLevel3": true    },    {      "level": 1,      "category": "format",      "description": "存在12处手动空格缩进，将自动替换为段落缩进",      "autoFixable": true,      "requiresLevel3": false    }  ],  "basicStats": {    "totalParagraphs": 256,    "headingCount": 32,    "tableCount": 8,    "imageCount": 12,    "floatingImageCount": 6,    "textBoxCount": 2,    "footnoteCount": 5  }}
+评分体系：
+总分100分，四个维度：├─ 样式规范度（40分）：Named Style使用率、Direct Format占比├─ 结构规律性（25分）：标题编号一致性、层级合理性├─ 格式一致性（20分）：字体字号统一度、间距一致性└─ 元素兼容度（15分）：浮动图片/文本框/复杂形状占比分流规则：├─ ≥80分 → 纯规则模式（rule）├─ 55~79分 → 混合增强模式（hybrid）└─ <55分 → 大模型主导模式（llm）
+
+工具3：文档结构智能解析
+工具名：parse_document_structure
+输入参数：
+{  "type": "object",  "required": ["docxPath"],  "properties": {    "docxPath": { "type": "string" },    "taskId": { "type": "string" },    "parseMode": {      "type": "string",      "enum": ["auto", "rule", "hybrid", "llm"],      "default": "auto"    },    "extractFontFormat": {      "type": "boolean",      "default": true    }  }}
+输出：
+{  "taskId": "uuid-xxxx",  "success": true,  "parseModeUsed": "hybrid",  "totalParagraphs": 256,  "ambiguousCount": 8,  "paragraphsStoredAt": "/tmp/layout_task_xxxx/structure/paragraphs.json",  "sectionsStoredAt": "/tmp/layout_task_xxxx/structure/sections.json",  "ambiguousParagraphs": [    {      "paraId": 47,      "text": "2.3 研究方法",      "candidates": [        {"type": "heading", "level": 2, "confidence": 0.61},        {"type": "heading", "level": 3, "confidence": 0.38}      ],      "contextBefore": "...上一段文本...",      "contextAfter": "...下一段文本...",      "ruleEvidence": "字号14pt，加粗，编号格式2.x符合2级标题"    }  ],  "needsAmbiguityResolution": true}
+标题层级四层判定：
+第1层：Named Style判定  → 段落样式名为 Heading 1~6 或 标题1~6 → 直接采信，置信度1.0第2层：编号规则判定  → 匹配编号正则（一、/ 1. / 1.1 / 第一章 等）→ 推断层级，置信度0.8~0.9第3层：格式特征聚类  → 字号、加粗、对齐组合特征 → 聚类归并为标题层级，置信度0.6~0.8第4层（混合/LLM模式）：返回 ambiguousParagraphs  → 置信度<0.7的段落不自动决策，交由Claude在对话层推理  → Claude调用 resolve_structure_ambiguity 写入判断结果
+
+工具4：模糊段落结构确认（新增）
+工具名：resolve_structure_ambiguity
+说明：接收Claude对低置信度段落的推理判断结果，写入任务缓存，供后续排版工具读取。这是方案A的核心实现，将Claude的推理能力正确地引入到MCP工具流程中。
+输入参数：
+{  "type": "object",  "required": ["taskId", "resolutions"],  "properties": {    "taskId": { "type": "string" },    "resolutions": {      "type": "array",      "description": "Claude对每个模糊段落的判断结果",      "items": {        "type": "object",        "required": ["paraId", "resolvedType"],        "properties": {          "paraId": { "type": "integer" },          "resolvedType": {            "type": "string",            "enum": ["heading", "body", "caption", "list", "reference", "skip"]          },          "resolvedLevel": {            "type": "integer",            "description": "标题类型时必填，1~6"          },          "reasoning": {            "type": "string",            "description": "Claude的判断依据，写入报告供审计"          }        }      }    }  }}
+输出：
+{  "success": true,  "resolvedCount": 8,  "updatedAt": "/tmp/layout_task_xxxx/structure/paragraphs.json",  "remainingAmbiguous": 0}
+
+工具5：全文档排版执行
+工具名：apply_document_layout
+输入参数（核心部分）：
+{  "type": "object",  "required": ["docxPath", "outputPath"],  "properties": {    "docxPath": { "type": "string" },    "outputPath": { "type": "string" },    "taskId": { "type": "string" },    "templatePath": {      "type": "string",      "description": "参考模板路径，未设置styleConfig项时继承模板样式"    },    "enableLevel3Ops": {      "type": "boolean",      "default": false    },    "styleConfig": {      "type": "object",      "properties": {        "page": {          "type": "object",          "properties": {            "width":         { "type": "number", "description": "页面宽度，cm" },            "height":        { "type": "number", "description": "页面高度，cm" },            "marginTop":     { "type": "number", "description": "上边距，cm" },            "marginBottom":  { "type": "number", "description": "下边距，cm" },            "marginLeft":    { "type": "number", "description": "左边距，cm" },            "marginRight":   { "type": "number", "description": "右边距，cm" },            "headerHeight":  { "type": "number", "description": "页眉高度，cm" },            "footerHeight":  { "type": "number", "description": "页脚高度，cm" }          }        },        "body": {          "type": "object",          "properties": {            "chineseFontName":  { "type": "string", "description": "中文字体，如宋体" },            "westernFontName":  { "type": "string", "description": "西文字体，如Times New Roman" },            "fontSize":         { "type": "number", "description": "字号，pt" },            "lineSpacing":      { "type": "number", "description": "行距倍数，如1.5" },            "firstLineIndent":  { "type": "number", "description": "首行缩进，字符数" },            "spaceBefore":      { "type": "number", "description": "段前间距，pt" },            "spaceAfter":       { "type": "number", "description": "段后间距，pt" },            "alignment": {              "type": "string",              "enum": ["left", "center", "right", "justify"]            }          }        },        "heading1": {          "type": "object",          "properties": {            "chineseFontName": { "type": "string" },            "westernFontName": { "type": "string" },            "fontSize":        { "type": "number" },            "bold":            { "type": "boolean" },            "alignment":       { "type": "string", "enum": ["left","center","right","justify"] },            "spaceBefore":     { "type": "number", "description": "段前间距，pt" },            "spaceAfter":      { "type": "number", "description": "段后间距，pt" },            "numberingStyle":  { "type": "string", "enum": ["arabic","chinese","none"] }          }        },        "heading2": {          "type": "object",          "description": "结构同heading1，此处省略重复字段定义",          "properties": {            "chineseFontName": { "type": "string" },            "westernFontName": { "type": "string" },            "fontSize":        { "type": "number" },            "bold":            { "type": "boolean" },            "alignment":       { "type": "string" },            "spaceBefore":     { "type": "number" },            "spaceAfter":      { "type": "number" },            "numberingStyle":  { "type": "string", "enum": ["arabic","chinese","none"] }          }        },        "heading3": {          "type": "object",          "properties": {            "chineseFontName": { "type": "string" },            "westernFontName": { "type": "string" },            "fontSize":        { "type": "number" },            "bold":            { "type": "boolean" },            "alignment":       { "type": "string" },            "spaceBefore":     { "type": "number" },            "spaceAfter":      { "type": "number" },            "numberingStyle":  { "type": "string", "enum": ["arabic","chinese","none"] }          }        },        "table": {          "type": "object",          "properties": {            "borderStyle":       { "type": "string", "enum": ["single","double","none"] },            "cellPadding":       { "type": "number", "description": "单元格内边距，pt" },            "headerBold":        { "type": "boolean" },            "headerAlignment":   { "type": "string" },            "chineseFontName":   { "type": "string" },            "westernFontName":   { "type": "string" },            "fontSize":          { "type": "number" }          }        },        "caption": {          "type": "object",          "properties": {            "fontSize":          { "type": "number" },            "alignment":         { "type": "string" },            "figurePrefix":      { "type": "string", "description": "图注前缀，如'图'" },            "tablePrefix":       { "type": "string", "description": "表注前缀，如'表'" },            "chineseFontName":   { "type": "string" },            "westernFontName":   { "type": "string" }          }        },        "references": {          "type": "object",          "properties": {            "fontSize":              { "type": "number" },            "chineseFontName":       { "type": "string" },            "westernFontName":       { "type": "string" },            "hangingIndent":         { "type": "number", "description": "悬挂缩进，字符数" },            "lineSpacing":           { "type": "number" },            "superscriptCitation":   { "type": "boolean", "description": "正文引用是否统一为上角标" }          }        }      }    },    "referenceStyle": {      "type": "string",      "enum": ["none", "GB7714-style-only"],      "default": "none",      "description": "none=不处理；GB7714-style-only=仅统一区块样式，不修改文献内容"    }  }}
+输出：
+{  "success": true,  "outputPath": "/tmp/layout_task_xxxx/layout_output.docx",  "operationStats": {    "L1_applied": 248,    "L2_applied": 12,    "L3_applied": 6,    "L3_skipped": 4  },  "alertList": [    {      "level": 2,      "opLevel": "L3",      "position": "第3节图3-1",      "description": "浮动图片已转为嵌入式，图文对应关系请人工确认"    },    {      "level": 3,      "opLevel": "L4",      "position": "参考文献第7条",      "description": "该条目信息不完整，系统不自动修正，请人工核对"    }  ],  "referencesStyleApplied": true}
+
+工具6：参考文献专项格式化
+工具名：format_document_references
+MVP阶段能力边界（明确）：
+✅ 支持：识别参考文献区块边界✅ 支持：统一区块内字体、字号、行距、悬挂缩进✅ 支持：将正文引用标记[1]统一规范为上角标格式✅ 支持：识别并标注格式各异的引用标记（[1-3]、[1,3,5]等）❌ 不支持（MVP）：解析参考文献字段（作者/标题/期刊/年份）❌ 不支持（MVP）：调整条目内容顺序或补全缺失字段❌ 永久禁止：自动修正参考文献内容信息
+输入参数：
+{  "type": "object",  "required": ["docxPath", "outputPath"],  "properties": {    "docxPath": { "type": "string" },    "outputPath": { "type": "string" },    "taskId": { "type": "string" },    "styleConfig": {      "type": "object",      "description": "参考文献区块样式，不填则继承apply_document_layout的references配置",      "properties": {        "fontSize":            { "type": "number" },        "chineseFontName":     { "type": "string" },        "westernFontName":     { "type": "string" },        "hangingIndent":       { "type": "number" },        "lineSpacing":         { "type": "number" },        "superscriptCitation": { "type": "boolean" }      }    }  }}
+输出：
+{  "success": true,  "outputPath": "/tmp/layout_task_xxxx/ref_formatted.docx",  "referenceBlockFound": true,  "itemCount": 42,  "citationMarksFixed": 36,  "warnings": [    "第7、15、23条参考文献信息不完整，已保留原文，请人工核对"  ]}
+
+工具7：多格式导出
+工具名：export_document_to_format
+输入参数：
+{  "type": "object",  "required": ["docxPath", "outputPath", "targetFormat"],  "properties": {    "docxPath":      { "type": "string" },    "outputPath":    { "type": "string" },    "targetFormat":  { "type": "string", "enum": ["docx", "pdf"] },    "taskId":        { "type": "string" },    "updateFields":  { "type": "boolean", "default": true,                       "description": "导出前是否自动更新目录、交叉引用等域代码" }  }}
+输出：
+{  "success": true,  "outputPath": "/path/to/final.pdf",  "targetFormat": "pdf",  "engineUsed": "libreoffice",  "fieldsUpdated": true,  "exportDurationMs": 5200}
+导出引擎选型：
+目标格式为docx → python-docx直接保存（保真100%）目标格式为pdf：  ├─ Windows + Word已安装 → docx2pdf调用Word（保真100%）  ├─ 其他平台 → LibreOffice命令行（保真90%+）  └─ 字体缺失兜底 → 内置中文字体包自动加载
+
+工具8：任务状态查询
+工具名：query_task_status
+输入参数：
+{  "type": "object",  "required": ["taskId"],  "properties": {    "taskId": { "type": "string" }  }}
+输出：
+{  "taskId": "uuid-xxxx",  "workDir": "/tmp/layout_task_xxxx/",  "status": "parsing",  "completedSteps": ["convert", "precheck"],  "availableArtifacts": {    "convertedDocx": "/tmp/layout_task_xxxx/source_converted.docx",    "precheckResult": "/tmp/layout_task_xxxx/precheck_result.json",    "structureData": null,    "layoutOutput": null,    "report": null  },  "createdAt": "2025-07-01T10:00:00Z",  "updatedAt": "2025-07-01T10:01:23Z",  "expiresAt": "2025-07-08T10:00:00Z"}
+
+工具9：排版报告生成
+工具名：generate_layout_report
+输入参数：
+{  "type": "object",  "required": ["taskId"],  "properties": {    "taskId": { "type": "string" },    "reportPath": { "type": "string",                    "description": "报告保存路径，默认存入任务目录" },    "reportFormat": { "type": "string", "enum": ["markdown", "txt"],                      "default": "markdown" }  }}
+输出：
+{  "success": true,  "reportPath": "/tmp/layout_task_xxxx/report.md",  "summary": {    "totalParagraphs": 256,    "L1_operations": 248,    "L2_operations": 12,    "L3_operations": 6,    "ambiguousResolvedByLLM": 8,    "highRiskAlerts": 1,    "mediumRiskAlerts": 3,    "lowRiskAlerts": 8  }}
+报告内容结构：
+# 排版处理报告## 基本信息- 任务ID、源文件、处理时间、总耗时## 文档概况- 预检评分与推荐模式- 解析模式、段落总数、模糊段落数## 操作统计- L1/L2/L3各级操作数量- 大模型辅助判断段落列表（含reasoning）## 异常告警- 高/中/低风险告警明细，含位置与描述## 人工核对清单- 需要人工确认的L3操作- 参考文献不完整条目- L4告警（需人工处理项）
+
+六、完整执行流程
+标准全流程（混合模式，含大模型辅助）
+用户输入自然语言需求        │        ▼Claude解析需求，提取：源文件路径、目标格式、样式要求、参考文献标准        │        ▼① convert_document_to_docx(inputPath, enableOCR?)  → 返回：taskId、convertedDocxPath、pdfType、restorationRisk        │        ├─ restorationRisk=high → Claude告知用户风险，询问是否继续        │        ▼② precheck_document_layout(docxPath, taskId)  → 返回：totalScore、recommendedMode、riskList        │        ├─ 存在L3级风险 → Claude告知用户并询问是否enableLevel3Ops        │        ▼③ parse_document_structure(docxPath, taskId, parseMode=auto)  → 返回：ambiguousParagraphs（低置信度段落列表）        │        ├─ needsAmbiguityResolution=true        │   → Claude基于ambiguousParagraphs内容进行推理        │   → 调用 resolve_structure_ambiguity(taskId, resolutions)        │        ▼④ apply_document_layout(docxPath, outputPath, taskId, styleConfig, enableLevel3Ops)  → 返回：operationStats、alertList        │        ▼⑤ format_document_references(docxPath, outputPath, taskId)   ← 仅在有参考文献时  → 返回：itemCount、citationMarksFixed、warnings        │        ▼⑥ export_document_to_format(docxPath, outputPath, taskId, targetFormat)  → 返回：finalOutputPath、engineUsed        │        ▼⑦ generate_layout_report(taskId)  → 返回：reportPath、summary        │        ▼Claude汇总输出：最终文件路径 + 核心告警 + 需人工处理清单
+快速单次调用（无状态模式）
+对于简单docx文件，跳过任务管理，直接链式调用：
+convert → parse → apply → export（不传taskId，各工具独立执行，适合调试与简单场景）
+
+七、大模型调用完整规范
+触发时机（仅以下场景）
+场景
+触发条件
+Claude处理方式
+标题层级模糊
+规则置信度 < 0.7
+基于段落文本、格式特征、上下文推理层级
+手动编号层级存疑
+编号格式匹配多个层级
+结合上下文编号序列判断
+区块边界不清
+摘要/引言/结论边界模糊
+基于语义理解判断区块归属
+文本框位置语义
+L3操作开启时，文本框插入位置不确定
+判断最合理的插入点
+Prompt设计规范
+【结构识别Prompt模板】你正在处理一份文档的结构解析任务。以下是规则引擎无法确定类型的段落，请基于给定信息判断其类型。【段落信息】ID: {paraId}文本内容: "{text}"格式特征: 字号{fontSize}pt, 加粗={bold}, 对齐={alignment}规则引擎候选: {candidates}（最高置信度{maxConf}）前文上下文: "{contextBefore}"后文上下文: "{contextAfter}"【判断规则】1. 严格基于给定信息判断，不要脑补文档未提供的内容2. 如果依然无法确定，将resolvedType设为"skip"，由人工处理3. 输出严格JSON格式，不要附加任何解释文字【输出格式】{  "paraId": {paraId},  "resolvedType": "heading|body|caption|list|reference|skip",  "resolvedLevel": 1~6（仅heading类型填写）,  "confidence": 0.0~1.0,  "reasoning": "判断依据简述"}
+Token成本估算
+模式
+触发段落数
+单段Token
+总Token
+成本级别
+规则模式
+0
+-
+0
+零成本
+混合模式
+10~30段
+~200 token/段
+2000~6000
+极低
+LLM主导模式
+50~100段
+~200 token/段
+10000~20000
+低
+降级策略
+大模型不可用 / 网络异常    → 自动降级为纯规则模式    → 低置信度段落标记为"待人工确认"    → 不中断排版流程，在报告中单独列出    用户配置 forceRuleMode=true    → 全程纯规则，不调用大模型    → 完全离线运行，无任何外部依赖
+
+八、参考文献处理分阶段规划
+MVP阶段（必须交付）
+目标：样式统一，不碰内容能力：  1. 基于正则识别参考文献区块起始标题     （"参考文献"/"References"/"Bibliography" 等关键词）  2. 识别区块内每个条目的边界（编号+内容）  3. 统一应用区块样式（字体、字号、行距、悬挂缩进）  4. 识别正文引用标记模式：     - [1]、[1,2,3]、[1-5] 等方括号格式     - 上标[1]、非上标[1] 统一转为上角标  5. 告警信息不完整的条目（缺少必要字段的明显迹象）不做：  - 不解析条目内部字段（作者/标题/期刊/年份）  - 不调整条目内容或顺序  - 不补全缺失信息
+高级阶段（可选扩展）
+接入策略（优先级排序）：  1. 自研简单规则解析器     → 针对GB7714格式，字段分隔规律明确，成本最低     → 仅处理解析置信度>0.85的条目，其余保留原文  2. pybtex（Python原生）     → 支持BibTeX格式，适合英文文献     → 不依赖外部运行时  3. GROBID（Java服务，可选）     → 准确率高，但需独立部署，内存需求4GB+     → 适合有专门服务器的场景，不进入默认依赖  硬性红线（高级阶段同样适用）：  → 低置信度条目永远保留原文并告警，不强制格式化  → 不补全缺失字段，不修正内容信息
+
+九、测试质量保障
+测试分层体系
+单元测试（每个函数级别）    → 格式解析函数、样式操作函数、规则引擎逻辑    → 覆盖率目标：核心模块 >80%集成测试（每个MCP工具）    → 验证工具的输入输出符合JSON Schema定义    → 验证taskId状态正确传递与缓存端到端测试（完整排版流程）    → 基于标准样本集，验证全链路输出正确性    → 每次版本迭代后自动运行，防止功能退化
+标准测试样本集（20份）
+基础场景（6份）：  ✦ 规范Named Style文档（预期：规则模式，满分）  ✦ 纯手动排版文档（预期：LLM模式，大量L2修复）  ✦ 无编号多级标题文档（预期：混合模式，大模型辅助）  ✦ 带大量表格文档（预期：表格标准化测试）  ✦ 带大量图片文档（预期：L3浮动图片转换测试）  ✦ 纯英文文档（预期：西文字体配置测试）格式输入场景（4份）：  ✦ 旧版.doc文件（预期：LibreOffice转换，格式比对）  ✦ 单栏文本型PDF（预期：pdf2docx还原质量验证）  ✦ 双栏复杂PDF（预期：高风险告警，内容完整性验证）  ✦ 扫描件PDF（预期：OCR提取，排版还原度告警）边界场景（6份）：  ✦ 带脚注/交叉引用/目录文档  ✦ 含文本框/复杂形状文档  ✦ 超长文档（>500段落，分片测试）  ✦ 含损坏图片引用文档  ✦ 加密PDF（预期：直接返回错误）  ✦ 空文档/极短文档（预期：边界处理）参考文献场景（4份）：  ✦ GB7714顺序编码制学术论文  ✦ 格式混乱的参考文献列表  ✦ 中英混合参考文献  ✦ 无参考文献文档（预期：跳过该步骤）
+排版结果自动化校验器
+这是保证测试有效性的核心工具，作为独立模块交付：
+class LayoutVerifier:    """排版结果自动化校验器"""    def verify(self, output_docx: str, style_config: dict) -> VerifyResult:        doc = Document(output_docx)        violations = []        for para in doc.paragraphs:            style_name = para.style.name            # 校验正文字号            if style_name == 'Normal':                for run in para.runs:                    if run.font.size and run.font.size != Pt(style_config['body']['fontSize']):                        violations.append(Violation(                            type='font_size_mismatch',                            position=para._element.getparent().index(para._element),                            expected=style_config['body']['fontSize'],                            actual=run.font.size.pt,                            text_preview=para.text[:30]                        ))            # 校验中文字体            if style_name in ['Normal', 'Heading 1', 'Heading 2']:                expected_font = style_config.get(                    self._style_key(style_name), {}                ).get('chineseFontName')                # ...字体校验逻辑        # 校验页面边距        section = doc.sections[0]        self._verify_margins(section, style_config['page'], violations)        return VerifyResult(            passed=len(violations) == 0,            violations=violations,            coverage=self._calc_coverage(doc, style_config)        )
+
+十、性能基准与资源规划
+耗时基准（标准50页学术论文，约2万字）
+环节
+纯规则模式
+混合模式（含LLM）
+说明
+格式转换（PDF→docx）
+2~5秒
+2~5秒
+pdf2docx本地处理
+文档预检
+<1秒
+<1秒
+本地特征提取
+结构解析
+<1秒
+<1秒
+规则部分本地
+LLM推理（10~30段）
+-
+3~10秒
+取决于网络与模型响应
+全量排版执行
+1~3秒
+1~3秒
+样式应用+修复
+PDF导出
+3~8秒
+3~8秒
+LibreOffice渲染
+全流程合计
+7~18秒
+10~30秒
+
+LibreOffice首次启动额外增加5~10秒，常驻后消除。建议MCP Server启动时预热LibreOffice进程。
+内存资源
+文档规模
+峰值内存
+说明
+≤50页
+100~300MB
+python-docx DOM解析
+50~200页
+300~600MB
+含大量图片时偏高
+>200页
+600MB~1.5GB
+建议分段处理
+优化策略
+① LibreOffice进程预热   MCP Server启动时执行一次空转换，消除后续调用的冷启动开销② 任务中间产物缓存   同一taskId内，已完成步骤的结果直接读取缓存，不重复执行   预计减少全流程耗时 60%（对已执行步骤的重复调用场景）③ 大文档分片处理   段落数>500时，结构解析结果分片存储   排版执行按分片批量处理，避免内存峰值超限④ 并发隔离策略   每个taskId使用独立工作目录   LibreOffice并发调用使用独立--user-installation目录隔离   MCP Server采用单进程+asyncio，避免多进程资源竞争
+
+十一、跨平台兼容性矩阵
+平台
+.doc转换
+docx解析排版
+PDF导出
+OCR支持
+备注
+Windows 10/11
+✅ LibreOffice✅ Word（备选）
+✅ 完整支持
+✅ Word（100%保真）✅ LibreOffice
+✅ PaddleOCR
+效果最优，推荐生产环境
+Linux (Ubuntu 20.04+)
+✅ LibreOffice
+✅ 完整支持
+✅ LibreOffice
+✅ PaddleOCR
+需预装中文字体
+macOS 12+
+✅ LibreOffice
+✅ 完整支持
+✅ LibreOffice
+✅ PaddleOCR
+不支持pywin32，无Word导出
+Docker (Ubuntu基底)
+✅ LibreOffice
+✅ 完整支持
+✅ LibreOffice
+✅ PaddleOCR
+环境一致性最强，推荐服务端
+关键平台注意事项
+Linux / Docker中文字体：
+# Ubuntu 必装中文字体apt-get install -y fonts-noto-cjk fonts-wqy-zenhei fonts-wqy-microhei# 刷新字体缓存fc-cache -fv
+Docker中LibreOffice配置要点：
+FROM ubuntu:22.04RUN apt-get update && apt-get install -y \    libreoffice \    fonts-noto-cjk \    fonts-wqy-zenhei \    python3 python3-pip \    && rm -rf /var/lib/apt/lists/*# 每个任务使用独立用户目录，避免并发冲突ENV LIBREOFFICE_USER_DIR=/tmp/lo_user# 非root用户运行，避免权限问题RUN useradd -m layoutuserUSER layoutuser# 预热LibreOffice（镜像构建时执行一次）RUN libreoffice --headless --convert-to docx /dev/null 2>/dev/null || true
+
+十二、分阶段实施计划
+阶段1：MVP最小可用版本（5~7天）
+目标：Claude Code可通过MCP调用完成标准docx排版主流程
+交付项
+技术要点
+验收标准
+任务状态管理
+taskId生成、工作目录创建、JSON中间产物读写
+工具间状态正确传递，支持断点续跑
+docx读取与输出
+python-docx完整读写能力
+100%内容保真
+双层标题识别
+Named Style + 编号规则两层判定
+标准论文识别率>90%
+L1+L2排版执行
+字体/行距/缩进/对齐统一，空行清理
+样式统一符合度>95%
+角标格式保留
+上标/下标在排版后完整保留
+角标保留率100%
+核心MCP接口
+convert/parse/apply/export 4个工具
+JSON Schema校验通过，Claude可正常调用
+基础测试
+单元测试 + 3~5份典型样本端到端测试
+核心模块覆盖率>70%
+
+阶段2：格式兼容与预检分流（5~8天）
+目标：支持全格式输入，建立预检分流与异常修复能力
+交付项
+技术要点
+验收标准
+.doc转换
+LibreOffice命令行集成，Windows备用pywin32
+.doc转换成功率>95%
+PDF类型预检
+加密/扫描件/复杂排版识别
+类型识别准确率>90%
+pdf2docx集成
+单栏文本型PDF转换，还原质量评估
+文本型PDF转换还原度>75%
+OCR可选能力
+PaddleOCR集成，扫描件文本提取
+OCR文本提取准确率>85%
+预检评分体系
+四维度评分与三级分流逻辑
+分流推荐与实际匹配度>80%
+全量风险扫描
+图片/结构/内容/字符四类异常检测
+覆盖计划内全部风险类别
+L3异常修复
+浮动图片转嵌入、空行规范化
+L3操作开启后正确执行
+跨平台PDF导出
+LibreOffice中文字体配置
+Linux/macOS导出无乱码
+precheck MCP接口
+precheck_document_layout
+接口Schema完整，输出正确
+
+阶段3：高级排版与大模型增强（7~14天）
+目标：接入大模型辅助判断，支持高级排版元素，上线参考文献能力
+交付项
+技术要点
+验收标准
+大模型两阶段交互
+resolve_structure_ambiguity工具实现
+低置信度段落经Claude判断后正确写入
+混合/LLM解析模式
+置信度阈值、降级策略
+混合模式识别准确率>规则模式15%+
+参考文献样式统一
+区块识别、样式应用、引用标记规范
+引用标记上角标转换准确率>95%
+自动目录生成
+基于标题层级生成多级目录样式
+目录与正文标题一致
+页眉页脚配置
+styleConfig扩展页眉页脚选项
+页码、标题文字正确显示
+多级列表处理
+手动编号与自动列表转换（L3）
+L3开启后正确转换
+脚注与交叉引用保留
+迁移排版时保留原有脚注
+脚注内容与编号完整保留
+format_references MCP接口
+完整参考文献工具
+接口Schema完整，输出正确
+resolve_ambiguity MCP接口
+模糊段落确认工具
+状态正确写入，apply可读取
+完整告警报告
+generate_layout_report工具
+报告内容完整，分级清晰
+
+阶段4：稳定性与交付完善（3~5天）
+目标：生产就绪，完整交付
+交付项
+技术要点
+验收标准
+全量测试用例
+覆盖20份样本集端到端测试
+通过率>90%
+自动化校验器
+LayoutVerifier完整实现
+样式符合度可量化
+MCP接口健壮性
+异常输入、文件不存在、格式错误的容错
+所有异常有明确错误码
+性能优化
+LibreOffice预热、缓存复用
+全流程耗时达到基准
+Docker支持
+Dockerfile + docker-compose
+容器内端到端测试通过
+文档完善
+接口文档、使用说明、Claude接入指南
+文档可独立指导部署使用
+
+十三、风险登记册
+ID
+风险描述
+概率
+影响
+应对措施
+兜底方案
+R1
+PDF转docx语序错乱
+高
+高
+转换前预检标注类型和还原度；复杂PDF输出高风险告警
+提示用户改用docx原文输入
+R2
+大模型推理出现幻觉
+中
+中
+规则结果为基准；置信度<0.6采信规则；低置信度结果报告标注
+降级纯规则，人工核对清单
+R3
+LibreOffice并发冲突
+中
+中
+独立user-installation目录隔离；asyncio单进程避免竞争
+顺序排队处理
+R4
+跨平台PDF中文乱码
+中
+高
+内置中文字体包；Docker镜像预装字体；Linux安装脚本
+Windows用Word导出兜底
+R5
+参考文献解析准确率不足
+高
+低
+MVP仅做样式统一，不碰内容；低置信度保留原文
+告警+人工核对
+R6
+python-docx无法处理复杂元素
+高
+中
+文本框/复杂形状归入L3；默认不处理，开启后仅处理简单文本框
+保留原生对象+告警
+R7
+大文档内存溢出
+低
+高
+段落>500分片处理；内存监控告警
+建议用户分割文档
+R8
+旧.doc文件转换元素丢失
+中
+中
+LibreOffice主方案；Windows Word备用
+输出转换质量告警
+R9
+LLM API不可用
+低
+低
+自动降级纯规则模式，不中断流程
+规则模式完整可用
+
+十四、最终交付物清单
+📦 交付物│├── 📂 src/                          # 核心代码库│   ├── mcp_server.py                # MCP Server入口，9个工具注册│   ├── task_manager.py              # 任务状态管理│   ├── converters/│   │   ├── doc_converter.py         # .doc转换（LibreOffice/pywin32）│   │   ├── pdf_converter.py         # PDF类型检测+转换│   │   └── ocr_engine.py            # OCR可选模块（PaddleOCR）│   ├── analyzer/│   │   ├── precheck.py              # 预检评分与分流│   │   └── structure_parser.py      # 标题层级+区块识别（四层判定）│   ├── layout/│   │   ├── style_applier.py         # L1+L2样式统一执行│   │   ├── element_fixer.py         # L3异常元素修复│   │   └── reference_formatter.py   # 参考文献样式处理│   ├── exporter/│   │   └── format_exporter.py       # docx/pdf多格式导出│   ├── report/│   │   └── report_generator.py      # 排版报告生成│   └── verifier/│       └── layout_verifier.py       # 排版结果自动化校验器│├── 📂 tests/                        # 测试体系│   ├── unit/                        # 单元测试│   ├── integration/                 # 集成测试│   ├── e2e/                         # 端到端测试│   └── samples/                     # 20份标准测试样本│├── 📂 templates/                    # 排版模板│   ├── academic_thesis.docx         # 学术论文模板│   ├── enterprise_report.docx       # 企业报告模板│   └── template_guide.md            # 模板定制说明│├── 📂 deploy/│   ├── Dockerfile                   # Docker镜像配置│   ├── docker-compose.yml           # 容器编排│   └── install_fonts.sh             # Linux字体安装脚本│└── 📂 docs/    ├── api_reference.md             # MCP接口完整文档    ├── claude_integration_guide.md  # Claude Code接入配置指南    ├── deployment_guide.md          # 跨平台部署说明    └── troubleshooting.md           # 常见问题排查手册
+
+版本说明：本计划书v3.0基于两轮完整审查意见修订，三个关键架构决策（大模型调用方案A、JSON分片存储、懒创建任务）在正文开头已锁定，所有后续设计均基于此展开，不存在内部矛盾。建议在阶段1 MVP完成后做一次架构复盘，确认任务状态管理的实际表现是否符合预期，再进入阶段2开发。
