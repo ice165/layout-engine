@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "layout-engine": {
+      "command": "poetry",
+      "args": ["run", "python", "-m", "src.mcp_server"],
+      "cwd": "D:/Claude Code/Project4"
+    }
+  }
+}
